@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Buses Vitoria</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Buses">
+<meta name="theme-color" content="#0066b3">
+<link rel="apple-touch-icon" href="icono-apple.png">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="leaflet.css">
+<link rel="stylesheet" href="maplibre-gl.css">
+<style>
+  html, body, #mapa { height: 100%; margin: 0; }
+  body { font: 15px/1.35 system-ui, sans-serif; color: #1c1c1e; }
+  button { font: inherit; cursor: pointer; border: 0; }
+  #barra { position: fixed; z-index: 1000; top: env(safe-area-inset-top); left: 0; right: 0;
+           display: flex; gap: 6px; padding: 10px; overflow-x: auto; }
+  #barra button { flex: none; min-width: 44px; height: 40px; padding: 0 12px; border-radius: 20px;
+                  background: #fff; box-shadow: 0 1px 4px #0004; border-bottom: 5px solid var(--c, #fff); font-weight: 700; }
+  #barra button[aria-pressed="true"] { background: var(--c, #222); color: var(--t, #fff); }
+  #estado { position: fixed; z-index: 1000; top: calc(56px + env(safe-area-inset-top)); left: 12px; min-height: 32px; padding: 4px 12px;
+            border-radius: 16px; font-size: 13px; background: #fffe; box-shadow: 0 1px 3px #0003; }
+  #estado:empty { display: none; }
+  #estado[data-ok="false"] { color: #9b1c1c; font-weight: 700; }
+  #panel { position: fixed; z-index: 1000; left: 0; right: 0; bottom: 0; max-height: 45%; overflow-y: auto;
+           background: #fff; border-radius: 16px 16px 0 0; box-shadow: 0 -2px 12px #0003;
+           padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
+  @media (min-width: 700px) { #panel { left: auto; top: 70px; bottom: 16px; right: 16px; width: 360px;
+                                       max-height: none; border-radius: 16px; } }
+  #panel[hidden] { display: none; }
+  header { display: flex; align-items: center; gap: 8px; }
+  header h1 { flex: 1; margin: 0; font-size: 17px; }
+  header button { width: 44px; height: 44px; background: none; font-size: 24px; }
+  .fila { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid #eee; }
+  .fila .texto { flex: 1; min-width: 0; }
+  .fila small { display: block; color: #666; }
+  .chapa { flex: none; min-width: 34px; padding: 3px 4px; border-radius: 6px; text-align: center; font-weight: 700; }
+  .min { font-weight: 700; font-size: 18px; white-space: nowrap; }
+  .fav { width: 100%; text-align: left; background: none; padding: 12px 0; border-top: 1px solid #eee; }
+  .bus-caja { position: relative; width: 48px; height: 48px; }
+  .bus { position: absolute; inset: 10px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 1px 4px #0006;
+         display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; }
+  .bus-flecha { position: absolute; inset: 0; }
+  .bus-flecha::before { content: ''; position: absolute; left: 15px; top: -1px; border: 9px solid transparent;
+                        border-bottom: 13px solid var(--c); border-top: 0; filter: drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000); }
+  .retraso { margin: 10px 0 6px; padding: 12px; border-radius: 10px; font-size: 18px; font-weight: 700; background: #eee; }
+  .retraso[data-estado="tarde"] { background: #fde2e2; color: #9b1c1c; }
+  .retraso[data-estado="pronto"] { background: #fff1c2; color: #7a5200; }
+  .retraso[data-estado="ok"] { background: #d9f5df; color: #14612b; }
+</style>
+</head>
+<body>
+<div id="mapa"></div>
+<nav id="barra" aria-label="Filtrar lineas"></nav>
+<button id="estado" title="Pedir datos nuevos ahora"></button>
+<section id="panel" aria-live="polite" hidden></section>
+<script src="leaflet.js"></script>
+<script src="maplibre-gl.js"></script>
+<script src="leaflet-maplibre-gl.js"></script>
+<script src="api-local.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...hijos) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...hijos);
+  return e;
+};
+const textoSobre = hex => {
+  const n = parseInt(hex.slice(1), 16);
+  return 0.3 * (n >> 16) + 0.59 * (n >> 8 & 255) + 0.11 * (n & 255) > 150 ? '#000' : '#fff';
+};
+
+const mapa = L.map('mapa', { zoomControl: false }).setView([42.8467, -2.6727], 13);
+// Fondo de calles sin comercios ni puntos de interes
+fetch('https://tiles.openfreemap.org/styles/liberty').then(r => r.json()).then(estilo => {
+  estilo.layers = estilo.layers.filter(c => !c.id.startsWith('poi'));
+  L.maplibreGL({ style: estilo }).addTo(mapa);
+});
+mapa.attributionControl.addAttribution('Datos: TUVISA / Open Data Euskadi');
+mapa.setMaxZoom(19);
+const lienzo = L.canvas({ tolerance: 8 });
+const capaLineas = L.layerGroup().addTo(mapa);
+const capaParadas = L.layerGroup().addTo(mapa);
+const capaBuses = L.layerGroup().addTo(mapa);
+
+let ultimaOk = null, datos, porId, buses = [], paradaAbierta = null, busAbierto = null, verEspeciales = false;
+const elegidas = new Set();
+let favoritas = [];
+try { favoritas = JSON.parse(localStorage.getItem('favoritas')) || []; } catch {}
+
+const visibles = () => datos.lineas.filter(l => elegidas.size ? elegidas.has(l.id) : l.regular);
+
+function pintarBarra() {
+  const boton = (texto, activo, alPulsar, color) => {
+    const b = el('button', { textContent: texto, onclick: alPulsar });
+    b.setAttribute('aria-pressed', activo);
+    if (color) { b.style.setProperty('--c', color); b.style.setProperty('--t', textoSobre(color)); }
+    return b;
+  };
+  const scroll = $('barra').scrollLeft;
+  $('barra').replaceChildren(
+    boton('★ Favoritas', false, verFavoritas),
+    boton('Todas', !elegidas.size, () => { elegidas.clear(); redibujar(true); }),
+    ...datos.lineas.filter(l => l.regular || verEspeciales).map(l => {
+      const b = boton(l.nombre, elegidas.has(l.id), () => {
+        elegidas.has(l.id) ? elegidas.delete(l.id) : elegidas.add(l.id);
+        redibujar(true);
+      }, l.color);
+      b.title = l.descripcion;
+      return b;
+    }),
+    boton('Especiales', verEspeciales, () => {
+      verEspeciales = !verEspeciales;
+      if (!verEspeciales) datos.lineas.filter(l => !l.regular).forEach(l => elegidas.delete(l.id));
+      redibujar(false);
+    })
+  );
+  $('barra').scrollLeft = scroll;
+}
+
+function radioParada() { return mapa.getZoom() >= 16 ? 8 : mapa.getZoom() >= 14 ? 5 : 3; }
+
+function redibujar(encuadrar) {
+  pintarBarra();
+  capaLineas.clearLayers();
+  capaParadas.clearLayers();
+  const paradas = new Map();  // stop_id -> color de la primera linea
+  for (const l of visibles()) {
+    for (const t of l.trazados)
+      L.polyline(t, { color: l.color, weight: 4, opacity: 0.8, renderer: lienzo, interactive: false }).addTo(capaLineas);
+    for (const id of l.paradas) if (!paradas.has(id)) paradas.set(id, l.color);
+  }
+  for (const [id, color] of paradas) {
+    const [nombre, lat, lon] = datos.paradas[id];
+    L.circleMarker([lat, lon], { renderer: lienzo, radius: radioParada(), color, weight: 2,
+                                 fillColor: '#fff', fillOpacity: 1 })
+      .bindTooltip(el('span', { textContent: nombre }))
+      .on('click', () => abrirParada(id)).addTo(capaParadas);
+  }
+  if (encuadrar && elegidas.size) {
+    const puntos = visibles().flatMap(l => l.trazados.flat());
+    if (puntos.length) mapa.fitBounds(puntos, { padding: [30, 30] });
+  }
+  pintarBuses();
+}
+
+function pintarBuses() {
+  capaBuses.clearLayers();
+  const ids = new Set(visibles().map(l => l.id));
+  const puestos = [];  // en pixeles: para que dos buses juntos no se tapen
+  for (const b of buses) {
+    if (!ids.has(b.linea)) continue;
+    const p = mapa.latLngToLayerPoint([b.lat, b.lon]);
+    let dx = 0;
+    while (puestos.some(q => Math.abs(q.x - p.x - dx) < 26 && Math.abs(q.y - p.y) < 26)) dx += 28;
+    puestos.push({ x: p.x + dx, y: p.y });
+    const l = porId[b.linea];
+    const circulo = el('div', { className: 'bus', textContent: l.nombre });
+    circulo.style.cssText = `background:${l.color};color:${textoSobre(l.color)}`;
+    const icono = el('div', { className: 'bus-caja' }, circulo);
+    if (b.rumbo !== null) {  // la punta de la flecha apunta hacia donde avanza
+      const flecha = el('div', { className: 'bus-flecha' });
+      flecha.style.setProperty('--c', l.color);
+      flecha.style.transform = `rotate(${b.rumbo}deg)`;
+      icono.prepend(flecha);
+    }
+    L.marker([b.lat, b.lon], { icon: L.divIcon({ html: icono, className: '', iconSize: [48, 48], iconAnchor: [24 - dx, 24] }),
+                              title: `Linea ${l.nombre}, bus ${b.numero}`, zIndexOffset: 1000 })
+      .on('click', () => abrirBus(b.id)).addTo(capaBuses);
+  }
+}
+
+function textoRetraso(m) {
+  if (m === null) return 'Sin dato de retraso';
+  return m > 0 ? `Va ${m} min con retraso` : m < 0 ? `Va ${-m} min adelantado` : 'Va en hora';
+}
+
+function abrirBus(id) {
+  busAbierto = id;
+  paradaAbierta = null;
+  $('panel').hidden = false;
+  mostrarBus(true);
+}
+
+function mostrarBus(centrar) {
+  const b = buses.find(x => x.id === busAbierto);
+  if (!b) {
+    $('panel').replaceChildren(cabecera('Bus'), el('p', { textContent: 'Este bus ya no aparece en los datos en vivo.' }));
+    return;
+  }
+  if (centrar) despejar([b.lat, b.lon]);
+  const l = porId[b.linea];
+  const chapa = el('span', { className: 'chapa', textContent: l.nombre });
+  chapa.style.background = l.color;
+  chapa.style.color = textoSobre(l.color);
+  const aviso = el('div', { className: 'retraso', textContent: textoRetraso(b.retraso) });
+  aviso.dataset.estado = b.retraso === null ? 'nd' : b.retraso > 0 ? 'tarde' : b.retraso < 0 ? 'pronto' : 'ok';
+  $('panel').replaceChildren(
+    cabecera(`Bus ${b.numero}`),
+    el('div', { className: 'fila' }, chapa, el('div', { className: 'texto' }, b.destino || l.descripcion)),
+    aviso,
+    ...(b.parada ? [el('p', { textContent: `${{ parada: 'En la parada', pasada: 'Última parada', camino: 'Próxima parada' }[b.estado] || 'Parada'}: ${b.parada}` })] : []));
+}
+
+function cabecera(titulo, ...extra) {
+  const cerrar = el('button', { textContent: '×', onclick: () => { paradaAbierta = busAbierto = null; $('panel').hidden = true; } });
+  cerrar.setAttribute('aria-label', 'Cerrar');
+  return el('header', {}, el('h1', { textContent: titulo }), ...extra, cerrar);
+}
+
+function despejar(punto) {  // que el panel no tape el punto
+  const hueco = innerWidth < 700 ? [40, innerHeight * 0.5] : [400, 40];
+  mapa.panInside(punto, { paddingTopLeft: [40, 80], paddingBottomRight: hueco });
+}
+
+function abrirParada(id) {
+  paradaAbierta = id;
+  busAbierto = null;
+  $('panel').hidden = false;
+  $('panel').replaceChildren(cabecera(datos.paradas[id][0]), el('p', { textContent: 'Cargando...' }));
+  despejar(datos.paradas[id].slice(1));
+  actualizarParada();
+}
+
+async function actualizarParada(fresco) {
+  const id = paradaAbierta;
+  if (!id) return;
+  let r;
+  try {
+    const respuesta = await fetch('api/parada?id=' + encodeURIComponent(id) + (fresco ? '&fresco=1' : ''));
+    if (!respuesta.ok) throw new Error(respuesta.status);
+    r = await respuesta.json();
+  } catch { r = null; }
+  if (id !== paradaAbierta) return;
+
+  const esFav = favoritas.includes(id);
+  const estrella = el('button', { textContent: esFav ? '★' : '☆', onclick: () => {
+    favoritas = esFav ? favoritas.filter(f => f !== id) : [...favoritas, id];
+    localStorage.setItem('favoritas', JSON.stringify(favoritas));
+    actualizarParada();
+  } });
+  estrella.setAttribute('aria-label', esFav ? 'Quitar de favoritas' : 'Guardar en favoritas');
+
+  const filas = !r ? [el('p', { textContent: 'Sin conexion con el servidor.' })] : r.llegadas.map(a => {
+    const l = porId[a.linea];
+    const chapa = el('span', { className: 'chapa', textContent: l.nombre });
+    chapa.style.background = l.color;
+    chapa.style.color = textoSobre(l.color);
+    const estado = !a.vivo ? 'horario previsto' :
+      a.retraso > 0 ? `${a.retraso} min de retraso` : a.retraso < 0 ? `${-a.retraso} min adelantado` : 'en hora';
+    return el('div', { className: 'fila' }, chapa,
+      el('div', { className: 'texto' }, a.destino, el('small', { textContent: `${a.hora} · ${estado}` })),
+      el('span', { className: 'min', textContent: a.minutos ? `${a.minutos} min` : 'ya' }));
+  });
+  if (r && !r.llegadas.length) filas.push(el('p', { textContent: 'No hay buses en los proximos 90 minutos.' }));
+  if (r && !r.envivo) filas.unshift(el('p', { textContent: 'Sin datos en vivo: se muestra el horario previsto.' }));
+  $('panel').replaceChildren(cabecera(datos.paradas[id][0], estrella), ...filas);
+}
+
+function verFavoritas() {
+  paradaAbierta = busAbierto = null;
+  $('panel').hidden = false;
+  const filas = favoritas.filter(id => datos.paradas[id]).map(id => el('button', {
+    className: 'fav', textContent: datos.paradas[id][0],
+    onclick: () => { mapa.setView(datos.paradas[id].slice(1), 17); abrirParada(id); }
+  }));
+  if (!filas.length) filas.push(el('p', { textContent: 'Toca una parada y pulsa la estrella para guardarla.' }));
+  $('panel').replaceChildren(cabecera('Favoritas'), ...filas);
+}
+
+async function actualizarBuses(fresco) {
+  let ok = true;
+  try {
+    const r = await fetch('api/buses' + (fresco ? '?fresco=1' : ''), { signal: AbortSignal.timeout(10000) });
+    const nuevos = r.ok ? await r.json() : null;  // null: el servidor no tiene datos en vivo
+    if (!nuevos) throw new Error('sin datos');
+    buses = nuevos;
+    ultimaOk = new Date();
+  } catch { ok = false; }  // se dejan los buses anteriores en el mapa
+  $('estado').dataset.ok = ok;
+  $('estado').textContent = `↻ ${ok ? 'Actualizado' : 'Sin conexión, datos de'} ${ultimaOk ? ultimaOk.toLocaleTimeString('es-ES') : '--'}`;
+  for (const b of buses) {  // sin rumbo en los datos: hacia donde esta su proxima parada
+    const p = datos.paradas[b.paradaId];
+    if (b.rumbo !== null || !p || b.estado !== 'camino') continue;
+    const dy = (p[1] - b.lat) * 111000, dx = (p[2] - b.lon) * 81600;
+    if (Math.hypot(dx, dy) > 25) b.rumbo = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+  }
+  pintarBuses();
+  if (busAbierto) mostrarBus(false);
+}
+
+async function iniciar() {
+  $('estado').textContent = 'Cargando líneas...';  // la primera vez el servidor tarda unos segundos en cargar el horario
+  try {
+    datos = await (await fetch('api/mapa')).json();
+  } catch {
+    $('panel').hidden = false;
+    $('panel').replaceChildren(el('p', { textContent: 'No se han podido cargar las lineas. Recarga la pagina.' }));
+    return;
+  }
+  porId = Object.fromEntries(datos.lineas.map(l => [l.id, l]));
+  redibujar(false);
+  mapa.on('zoomend', () => { capaParadas.eachLayer(c => c.setRadius(radioParada())); pintarBuses(); });
+  actualizarBuses();
+  const refrescar = fresco => { actualizarBuses(fresco); actualizarParada(fresco); };
+  $('estado').onclick = () => { $('estado').textContent = '↻ Actualizando...'; refrescar(true); };
+  setInterval(() => { if (!document.hidden) refrescar(); }, 15000);
+  // en segundo plano o con el PC suspendido el navegador para los temporizadores: al volver, al momento
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refrescar(); });
+  addEventListener('online', () => refrescar());
+}
+iniciar();
+</script>
+</body>
+</html>
