@@ -49,6 +49,23 @@
   .retraso[data-estado="tarde"] { background: #fde2e2; color: #9b1c1c; }
   .retraso[data-estado="pronto"] { background: #fff1c2; color: #7a5200; }
   .retraso[data-estado="ok"] { background: #d9f5df; color: #14612b; }
+  .etiqueta { width: 52px; flex: none; }
+  .campo { flex: 1; min-width: 0; padding: 10px; border-radius: 8px; background: #f2f2f7; text-align: left;
+           overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .campo[aria-pressed="true"] { outline: 2px solid #0066b3; background: #eaf3fb; }
+  .chico { flex: none; padding: 8px 10px; border-radius: 8px; background: #e5e5ea; }
+  .buscar { width: 100%; height: 44px; margin: 10px 0 4px; border-radius: 10px; background: #0066b3; color: #fff; font-weight: 700; }
+  .buscar:disabled { opacity: .4; }
+  .opcion { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; width: 100%; padding: 10px 4px;
+            text-align: left; background: none; border-top: 1px solid #eee; }
+  .opcion[aria-pressed="true"] { background: #eaf3fb; }
+  .opcion small { flex-basis: 100%; color: #666; }
+  .paso { display: flex; gap: 8px; align-items: flex-start; padding: 6px 4px 6px 12px; font-size: 14px; }
+  .paso small { display: block; color: #555; }
+  .punto { width: 28px; height: 28px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 1px 4px #0006;
+           color: #fff; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+  .punto.de { background: #14612b; }
+  .punto.a { background: #9b1c1c; }
 </style>
 </head>
 <body>
@@ -102,6 +119,7 @@ function pintarBarra() {
   const scroll = $('barra').scrollLeft;
   $('barra').replaceChildren(
     boton('★ Favoritas', false, verFavoritas),
+    boton('Ruta', false, panelRuta),
     boton('Todas', !elegidas.size, () => { elegidas.clear(); redibujar(true); }),
     ...datos.lineas.filter(l => l.regular || verEspeciales).map(l => {
       const b = boton(l.nombre, elegidas.has(l.id), () => {
@@ -205,7 +223,7 @@ function mostrarBus(centrar) {
 }
 
 function cabecera(titulo, ...extra) {
-  const cerrar = el('button', { textContent: '×', onclick: () => { paradaAbierta = busAbierto = null; $('panel').hidden = true; } });
+  const cerrar = el('button', { textContent: '×', onclick: () => { paradaAbierta = busAbierto = eligiendo = null; $('panel').hidden = true; } });
   cerrar.setAttribute('aria-label', 'Cerrar');
   return el('header', {}, el('h1', { textContent: titulo }), ...extra, cerrar);
 }
@@ -216,6 +234,10 @@ function despejar(punto) {  // que el panel no tape el punto
 }
 
 function abrirParada(id) {
+  if (eligiendo) {  // se esta eligiendo el origen o el destino de una ruta
+    const [nombre, lat, lon] = datos.paradas[id];
+    return ponerPunto(lat, lon, nombre);
+  }
   paradaAbierta = id;
   busAbierto = null;
   $('panel').hidden = false;
@@ -268,6 +290,135 @@ function verFavoritas() {
   }));
   if (!filas.length) filas.push(el('p', { textContent: 'Toca una parada y pulsa la estrella para guardarla.' }));
   $('panel').replaceChildren(cabecera('Favoritas'), ...filas);
+}
+
+// ---- ruta de A a B ----
+const capaPuntos = L.layerGroup().addTo(mapa);
+const capaRuta = L.layerGroup().addTo(mapa);
+const ruta = { de: null, a: null, hora: '', opciones: null, elegida: 0, aviso: '', buscando: false };
+let eligiendo = null;  // 'de' o 'a' mientras se espera un toque en el mapa o en una parada
+
+const chapaDe = id => {
+  const l = porId[id] || { nombre: id, color: '#666666' };
+  const c = el('span', { className: 'chapa', textContent: l.nombre });
+  c.style.background = l.color;
+  c.style.color = textoSobre(l.color);
+  return c;
+};
+
+function pintarPuntos() {
+  capaPuntos.clearLayers();
+  for (const [clave, letra] of [['de', 'A'], ['a', 'B']]) {
+    if (!ruta[clave]) continue;
+    L.marker([ruta[clave].lat, ruta[clave].lon], { interactive: false, zIndexOffset: 2000,
+      icon: L.divIcon({ html: el('div', { className: 'punto ' + clave, textContent: letra }), className: '', iconSize: [28, 28], iconAnchor: [14, 14] }) })
+      .addTo(capaPuntos);
+  }
+}
+
+function ponerPunto(lat, lon, texto, clave = eligiendo) {
+  if (!clave) return;
+  if (clave === eligiendo) eligiendo = null;
+  ruta[clave] = { lat, lon, texto };
+  ruta.opciones = null;
+  ruta.aviso = '';
+  capaRuta.clearLayers();
+  pintarPuntos();
+  panelRuta();
+}
+mapa.on('click', e => { if (eligiendo) ponerPunto(e.latlng.lat, e.latlng.lng, 'Punto del mapa'); });
+
+function ubicacion() {
+  if (!navigator.geolocation) return alert('Este navegador no da la ubicación.');
+  navigator.geolocation.getCurrentPosition(
+    p => { ponerPunto(p.coords.latitude, p.coords.longitude, 'Mi ubicación', 'de'); mapa.panTo([p.coords.latitude, p.coords.longitude]); },
+    () => alert('No se ha podido obtener la ubicación. Revisa el permiso en Ajustes.'),
+    { enableHighAccuracy: true, timeout: 10000 });
+}
+
+function borrarRuta() {
+  ruta.de = ruta.a = ruta.opciones = null;
+  ruta.aviso = '';
+  eligiendo = null;
+  capaRuta.clearLayers();
+  capaPuntos.clearLayers();
+  panelRuta();
+}
+
+async function buscarRuta() {
+  Object.assign(ruta, { buscando: true, opciones: null, aviso: '' });
+  capaRuta.clearLayers();
+  panelRuta();
+  try {
+    const q = new URLSearchParams({ de: `${ruta.de.lat},${ruta.de.lon}`, a: `${ruta.a.lat},${ruta.a.lon}` });
+    if (ruta.hora) q.set('hora', ruta.hora);
+    const r = await fetch('api/ruta?' + q, { signal: AbortSignal.timeout(30000) });
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    Object.assign(ruta, { opciones: d.opciones, aviso: d.aviso, elegida: 0 });
+  } catch (e) {
+    ruta.aviso = e.message === '404' ? 'Esta función solo está en la versión web del móvil.' : 'No se ha podido calcular la ruta. Inténtalo de nuevo.';
+  }
+  ruta.buscando = false;
+  pintarRuta();
+  panelRuta();
+}
+
+function pintarRuta() {  // dibuja en el mapa la opcion elegida
+  capaRuta.clearLayers();
+  const o = ruta.opciones && ruta.opciones[ruta.elegida];
+  if (!o) return;
+  const puntos = [[ruta.de.lat, ruta.de.lon], [ruta.a.lat, ruta.a.lon]];
+  for (const t of o.tramos) {
+    if (t.tipo === 'andar') {
+      L.polyline([t.desde, t.hasta], { color: '#444', weight: 4, dashArray: '2 8', interactive: false }).addTo(capaRuta);
+      continue;
+    }
+    L.polyline(t.trazado, { color: porId[t.linea].color, weight: 8, opacity: 0.9, interactive: false }).addTo(capaRuta);
+    for (const p of [t.trazado[0], t.trazado[t.trazado.length - 1]])
+      L.circleMarker(p, { radius: 6, color: '#000', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false }).addTo(capaRuta);
+    puntos.push(...t.trazado);
+  }
+  const hueco = innerWidth < 700 ? [40, innerHeight * 0.5] : [400, 40];
+  mapa.fitBounds(puntos, { paddingTopLeft: [40, 80], paddingBottomRight: hueco });
+}
+
+const estadoBus = t => !t.vivo ? 'Horario previsto, sin dato en vivo'
+  : t.subida.retraso > 0 ? `Va ${t.subida.retraso} min con retraso` : t.subida.retraso < 0 ? `Va ${-t.subida.retraso} min adelantado` : 'Va en hora';
+
+const pasosRuta = o => o.tramos.map(t => t.tipo === 'andar'
+  ? el('div', { className: 'paso', textContent: `Anda ${t.min} min (${t.m} m) hasta ${t.a}` })
+  : el('div', { className: 'paso' }, chapaDe(t.linea), el('div', {}, `Hacia ${t.destino}`,
+      el('small', { textContent: `Sube en ${t.subida.parada} a las ${t.subida.hora}${t.espera ? ` (esperas ${t.espera} min)` : ''}` }),
+      el('small', { textContent: estadoBus(t) }),
+      el('small', { textContent: `Baja en ${t.bajada.parada} a las ${t.bajada.hora} (${t.paradas} paradas)` }))));
+
+function panelRuta() {
+  paradaAbierta = busAbierto = null;
+  $('panel').hidden = false;
+  const campo = (clave, titulo) => {
+    const boton = el('button', { className: 'campo', onclick: () => { eligiendo = clave; panelRuta(); },
+      textContent: eligiendo === clave ? 'Toca el mapa o una parada...' : ruta[clave] ? ruta[clave].texto : 'Elegir' });
+    boton.setAttribute('aria-pressed', eligiendo === clave);
+    return el('div', { className: 'fila' }, el('b', { className: 'etiqueta', textContent: titulo }), boton,
+      ...(clave === 'de' ? [el('button', { className: 'chico', textContent: 'Mi ubicación', onclick: ubicacion })] : []));
+  };
+  const hora = el('input', { type: 'time', value: ruta.hora, oninput: e => { ruta.hora = e.target.value; } });
+  const opciones = (ruta.opciones || []).flatMap((o, i) => {
+    const elegida = i === ruta.elegida;
+    const chapas = o.tramos.filter(t => t.tipo === 'bus').map(t => chapaDe(t.linea));
+    const cuantos = chapas.length ? (o.transbordos ? `${o.transbordos} transbordo${o.transbordos > 1 ? 's' : ''}` : 'directo') : 'andando';
+    const boton = el('button', { className: 'opcion', onclick: () => { ruta.elegida = i; pintarRuta(); panelRuta(); } },
+      el('b', { textContent: `${o.salidaTxt} a ${o.llegadaTxt}` }), `${o.min} min`, ...chapas,
+      el('small', { textContent: `${cuantos} · andas ${o.andar} min` }));
+    boton.setAttribute('aria-pressed', elegida);
+    return elegida ? [boton, ...pasosRuta(o)] : [boton];
+  });
+  $('panel').replaceChildren(cabecera('Ruta'), campo('de', 'Desde'), campo('a', 'Hasta'),
+    el('div', { className: 'fila' }, el('b', { className: 'etiqueta', textContent: 'Salida' }), hora, el('small', { textContent: 'vacío = ahora' })),
+    el('button', { className: 'buscar', textContent: ruta.buscando ? 'Buscando...' : 'Buscar ruta', disabled: !ruta.de || !ruta.a || ruta.buscando, onclick: buscarRuta }),
+    ...(ruta.aviso ? [el('p', { textContent: ruta.aviso })] : []), ...opciones,
+    ...(ruta.de || ruta.a ? [el('button', { className: 'chico', textContent: 'Borrar ruta', onclick: borrarRuta })] : []));
 }
 
 async function actualizarBuses(fresco) {
